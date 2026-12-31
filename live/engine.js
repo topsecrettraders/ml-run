@@ -12,6 +12,7 @@ const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "
 const TOP = 10;
 
 const nans = () => new Float64Array(T).fill(NaN);
+const small = () => new Float32Array(T).fill(NaN); // recorded readings are kept small: the server has little memory
 const rname = (r) => (r === 999 ? "all strikes" : "ATM±" + r);
 
 // ---------------------------------------------------------------- reading a day file, one minute at a time
@@ -60,7 +61,7 @@ export async function readFile(file, chunks, from = 0) {
       const data = JSON.parse(buf.slice(open, end + 2));
       for (const sym in data) {
         let a = bucket.syms.get(sym);
-        if (!a) bucket.syms.set(sym, (a = { p: nans(), b: nans(), s: nans() }));
+        if (!a) bucket.syms.set(sym, (a = { p: small(), b: small(), s: small() }));
         const d = data[sym];
         a.p[i] = lastPrice(d.p);
         a.b[i] = last(d.b);
