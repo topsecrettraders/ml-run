@@ -208,6 +208,9 @@ def outcomes(six, delay=0):
     return out
 
 
+INFO = {}                                          # filled by build(): who the stocks are
+
+
 def build(report):
     days = data.days()
     cons = {}
@@ -219,6 +222,7 @@ def build(report):
     members = sorted({s for w in cons.values() for s in w})
     top = sorted(first, key=lambda s: -first[s])[:TOP_STOCKS]
     built, names, signal, weights = [], None, None, first
+    INFO.update(members=members, top=top, weights=first)
     for date, files in days.items():
         weights = cons.get(date, weights)
         data.prefetch([f"days/{date}/{f}" for f in files
@@ -249,7 +253,8 @@ def build(report):
             names, signal = table.names, np.array(table.signal)
         elif names != table.names:
             raise RuntimeError(f"columns differ on {date}")
-        built.append({"date": date, "x": x, "move": outcomes(six), "late": outcomes(six, 1)})
+        INFO["weights"] = weights
+        built.append({"date": date, "x": x, "move": outcomes(six), "late": outcomes(six, 1), "six": six})
     return built, names, signal
 
 
