@@ -1,19 +1,18 @@
-// The live twin of mlcore/bias.py + mlcore/learn.py: recorded day files -> readings -> the learner's chance of "up".
-// Holds no calculations of its own for the flows: they arrive inside the model. Checked against the Python code
-// on real recordings by mlcore/export.py.
+// Recorded day files -> readings -> the model's chance of "up". The same file builds the readings for training
+// and runs on the site, so the two cannot differ. It holds no flow calculations of its own: they arrive inside
+// the settings it is given.
 
 export const T = 375;
 const FIRST = 9 * 60 + 15, START = 5;
-const FLOWS = ["Overall", "Net", "Absolute"];
 const LEGS = ["cb", "cs", "pb", "ps"];
-const RANGES = [1, 2, 3, 4, 5, 7, 10, 15, 20, 30, 999];
-const STOCK_RANGES = [1, 2, 3, 4, 5, 10];
+const FLOWS = ["Net", "Overall", "Absolute"];
+const OFFSETS = [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5];
+const WINDOWS = [1, 3, 5, 999];
 const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 const TOP = 10;
 
 const nans = () => new Float64Array(T).fill(NaN);
 const small = () => new Float32Array(T).fill(NaN); // recorded readings are kept small: the server has little memory
-const rname = (r) => (r === 999 ? "all strikes" : "ATM±" + r);
 
 // ---------------------------------------------------------------- reading a day file, one minute at a time
 const MARK = /\{"exchange":("(?:[^"\\]|\\.)*"),"expiry":("(?:[^"\\]|\\.)*"),"minutes":\{|"(\d\d):(\d\d)":\{/g;
@@ -115,28 +114,6 @@ function clean(x, rows) { // a value far from the previous 15 minutes is replace
   return out;
 }
 
-const percent = (n, d) => {
-  const out = nans();
-  for (let t = 0; t < T; t++) if (d[t] > 0) out[t] = (100 * n[t]) / d[t];
-  return out;
-};
-
-function weighted(cols, w) { // cols[stock][t]: average by weight, only when at least half the weight is there
-  const out = nans();
-  let all = 0;
-  for (const v of w) all += v;
-  const need = 0.5 * Math.max(all, 1e-9);
-  for (let t = 0; t < T; t++) {
-    let there = 0, sum = 0;
-    for (let j = 0; j < cols.length; j++) {
-      const v = cols[j][t];
-      if (Number.isFinite(v)) { there += w[j]; sum += v * w[j]; }
-    }
-    if (there >= need) out[t] = sum / Math.max(there, 1e-9);
-  }
-  return out;
-}
-
 function strikeOf(sym, root, expiry) {
   const side = sym.slice(-2), body = sym.slice(0, -2);
   if (side !== "CE" && side !== "PE") return null;
@@ -177,208 +154,380 @@ function readChain(buckets, root, expiry, rows) {
   return ch;
 }
 
-function legTotals(ch, spot, ranges) {
-  const K = ch.k.length, out = new Map();
-  for (const r of ranges) out.set(r, { cb: new Float64Array(T), cs: new Float64Array(T), pb: new Float64Array(T), ps: new Float64Array(T) });
-  const cum = new Float64Array(K + 1);
+function weighted(cols, w) { // cols[stock][t]: average by weight, only when at least half the weight is there
+  const out = nans();
+  let all = 0;
+  for (const v of w) all += v;
+  const need = 0.5 * Math.max(all, 1e-9);
   for (let t = 0; t < T; t++) {
-    const price = Number.isNaN(spot[t]) ? 0 : spot[t];
-    let cut = 0;
-    while (cut < K && ch.k[cut] < price) cut++;
-    for (const n of LEGS) {
-      for (let j = 0; j < K; j++) cum[j + 1] = cum[j] + ch[n][j][t];
-      for (const r of ranges) {
-        const lo = r === 999 ? 0 : Math.min(Math.max(cut - r, 0), K);
-        const hi = r === 999 ? K : Math.min(Math.max(cut + r, 0), K);
-        out.get(r)[n][t] = cum[hi] - cum[lo];
+    let there = 0, sum = 0;
+    for (let j = 0; j < cols.length; j++) {
+      const v = cols[j][t];
+      if (Number.isFinite(v)) { there += w[j]; sum += v * w[j]; }
+    }
+    if (there >= need) out[t] = sum / Math.max(there, 1e-9);
+  }
+  return out;
+}
+
+const series = (fn) => { const v = new Float64Array(T); for (let t = 0; t < T; t++) v[t] = fn(t); return v; };
+const share = (n, d) => (d > 0 ? (100 * n) / d : NaN);
+const logRatio = (a, b) => (a > 0 && b > 0 ? 100 * Math.log(a / b) : NaN);
+const diff = (a, w) => series((t) => (t >= w ? a[t] - a[t - w] : NaN));
+
+/** A table of named columns. */
+function writer() {
+  const cols = new Map();
+  const put = (name, fn) => {
+    const v = new Float32Array(T);
+    for (let t = 0; t < T; t++) { const x = fn(t); v[t] = Number.isFinite(x) ? x : NaN; }
+    cols.set(name, v);
+  };
+  /** A series and, as asked, its recent average, its changes and its change since 9:20. */
+  const shaped = (name, m, { avg = [], ch = [], open = false } = {}) => {
+    put(name, (t) => m[t]);
+    for (const w of avg) put(`${name} avg${w}`, (t) => {
+      if (t < w - 1) return NaN;
+      let s = 0;
+      for (let i = t - w + 1; i <= t; i++) s += m[i];
+      return s / w;
+    });
+    for (const w of ch) put(`${name} ch${w}`, (t) => (t >= w ? m[t] - m[t - w] : NaN));
+    if (open) put(`${name} open`, (t) => (t >= START ? m[t] - m[START] : NaN));
+  };
+  return { cols, put, shaped };
+}
+
+const firstSym = (bucket) => (bucket ? bucket.syms.values().next().value : undefined);
+
+/** Buyers and sellers waiting, one value a minute; NaN until there is something. */
+function quantities(a, rows) {
+  const b = clean(ffill(a.b), rows), s = clean(ffill(a.s), rows), outB = nans(), outS = nans();
+  for (let t = 0; t < T; t++) {
+    const bv = Number.isNaN(b[t]) ? 0 : b[t], sv = Number.isNaN(s[t]) ? 0 : s[t];
+    if (bv + sv > 0) { outB[t] = bv; outS[t] = sv; }
+  }
+  return [outB, outS];
+}
+
+/** The flow of one set of totals {cb, cs, pb, ps}, as a percentage of what it is a share of. */
+function flowPct(tot, sums, name) {
+  const [num, den] = sums[name];
+  let n = 0, d = 0;
+  for (const k in num) n += tot[k] * num[k];
+  for (const k in den) d += tot[k] * den[k];
+  return share(n, d);
+}
+
+// ---------------------------------------------------------------- NIFTY options, strike by strike around ATM
+const METRICS = ["cb%", "cs%", "pb%", "ps%", "Net%", "Overall%", "Absolute%"];
+
+function metrics(tot, sums, out) {
+  const all = tot.cb + tot.cs + tot.pb + tot.ps;
+  out[0] = share(tot.cb, all); out[1] = share(tot.cs, all); out[2] = share(tot.pb, all); out[3] = share(tot.ps, all);
+  for (let i = 0; i < 3; i++) out[4 + i] = flowPct(tot, sums, FLOWS[i]);
+  return out;
+}
+
+function optionReadings(w, tag, ch, spot, sums) {
+  const K = ch.k.length;
+  const atm = new Int32Array(T).fill(-1); // the strike nearest the spot: offset 0
+  for (let t = 0; t < T; t++) {
+    if (!Number.isFinite(spot[t])) continue;
+    let best = 0;
+    for (let i = 1; i < K; i++) if (Math.abs(ch.k[i] - spot[t]) < Math.abs(ch.k[best] - spot[t])) best = i;
+    atm[t] = best;
+  }
+  // strike by strike
+  const each = METRICS.map(() => Array.from({ length: K }, nans));
+  const one = new Float64Array(METRICS.length);
+  const size = Array.from({ length: K }, (_, i) => series((t) => ch.cb[i][t] + ch.cs[i][t] + ch.pb[i][t] + ch.ps[i][t]));
+  for (let i = 0; i < K; i++) {
+    for (let t = 0; t < T; t++) {
+      metrics({ cb: ch.cb[i][t], cs: ch.cs[i][t], pb: ch.pb[i][t], ps: ch.ps[i][t] }, sums, one);
+      for (let m = 0; m < METRICS.length; m++) each[m][i][t] = one[m];
+    }
+  }
+  const around = new Float64Array(T);
+  for (let t = 0; t < T; t++) {
+    let s = 0;
+    for (const o of OFFSETS) { const i = atm[t] + o; if (atm[t] >= 0 && i >= 0 && i < K) s += size[i][t]; }
+    around[t] = s;
+  }
+  for (const o of OFFSETS) {
+    const at = (t) => { const i = atm[t] + o; return atm[t] >= 0 && i >= 0 && i < K ? i : -1; };
+    const name = `opt:${tag} s${o > 0 ? "+" : ""}${o}`;
+    for (let m = 0; m < METRICS.length; m++) {
+      w.put(`${name} ${METRICS[m]}`, (t) => (at(t) < 0 ? NaN : each[m][at(t)][t]));
+      for (const lag of [5, 15]) { // the change of the SAME strike
+        w.put(`${name} ${METRICS[m]} ch${lag}`, (t) => (t >= lag && at(t) >= 0 ? each[m][at(t)][t] - each[m][at(t)][t - lag] : NaN));
+      }
+    }
+    w.put(`${name} size%`, (t) => (at(t) < 0 ? NaN : share(size[at(t)][t], around[t])));
+  }
+  // which strike around ATM holds the most of each
+  for (const leg of LEGS) {
+    w.put(`opt:${tag} most ${leg}`, (t) => {
+      if (atm[t] < 0) return NaN;
+      let best = NaN, high = 0;
+      for (const o of OFFSETS) { const i = atm[t] + o; if (i >= 0 && i < K && ch[leg][i][t] > high) { high = ch[leg][i][t]; best = o; } }
+      return best;
+    });
+  }
+  // windows of strikes: ATM-r .. ATM+r
+  const cum = {};
+  for (const leg of LEGS) {
+    cum[leg] = new Float64Array((K + 1) * T);
+    for (let t = 0; t < T; t++) for (let i = 0; i < K; i++) cum[leg][t * (K + 1) + i + 1] = cum[leg][t * (K + 1) + i] + ch[leg][i][t];
+  }
+  for (const r of WINDOWS) {
+    const name = `opt:${tag} ${r === 999 ? "all" : "w" + r}`;
+    const total = (t, when) => { // the strikes in range at minute t, as they stood at minute `when`
+      const lo = r === 999 ? 0 : Math.max(atm[t] - r, 0), hi = r === 999 ? K : Math.min(atm[t] + r + 1, K);
+      const out = {};
+      for (const leg of LEGS) out[leg] = cum[leg][when * (K + 1) + hi] - cum[leg][when * (K + 1) + lo];
+      return out;
+    };
+    const now = METRICS.map(nans);
+    const then = {};
+    for (let t = 0; t < T; t++) {
+      if (atm[t] < 0) continue;
+      metrics(total(t, t), sums, one);
+      for (let m = 0; m < METRICS.length; m++) now[m][t] = one[m];
+    }
+    for (const lag of [5, 15, 60, 0]) { // 0: since 9:20
+      then[lag] = METRICS.map(nans);
+      for (let t = START; t < T; t++) {
+        const when = lag ? t - lag : START;
+        if (atm[t] < 0 || when < 0) continue;
+        metrics(total(t, when), sums, one);
+        for (let m = 0; m < METRICS.length; m++) then[lag][m][t] = one[m];
+      }
+    }
+    for (let m = 0; m < METRICS.length; m++) {
+      w.shaped(`${name} ${METRICS[m]}`, now[m], { avg: [15] });
+      for (const lag of [5, 15, 60]) w.put(`${name} ${METRICS[m]} ch${lag}`, (t) => now[m][t] - then[lag][m][t]);
+      w.put(`${name} ${METRICS[m]} open`, (t) => now[m][t] - then[0][m][t]);
+    }
+    if (r === 5 || r === 999) { // how much the quantities themselves grew
+      for (const leg of LEGS) {
+        for (const lag of [5, 15, 30, 0]) {
+          w.put(`${name} ${leg} grow${lag || "open"}`, (t) => {
+            const when = lag ? t - lag : START;
+            return t >= START && when >= 0 && atm[t] >= 0 ? logRatio(total(t, t)[leg], total(t, when)[leg]) : NaN;
+          });
+        }
       }
     }
   }
-  return out;
 }
 
-function flows(tot, sums) {
-  const out = {};
-  for (const name of FLOWS) {
-    const [num, den] = sums[name];
-    const n = new Float64Array(T), d = new Float64Array(T);
-    for (const k in num) for (let t = 0; t < T; t++) n[t] += tot[k][t] * num[k];
-    for (const k in den) for (let t = 0; t < T; t++) d[t] += tot[k][t] * den[k];
-    out[name] = [n, d];
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------- the table of readings
-function table() {
-  const cols = new Map();
-  const put = (name, v) => cols.set(name, v);
-  return {
-    cols,
-    add(names, mats, few) {
-      for (let c = 0; c < names.length; c++) {
-        const m = mats[c], name = names[c];
-        const col = (fn) => {
-          const v = new Float32Array(T);
-          for (let t = 0; t < T; t++) { const x = fn(t); v[t] = Number.isFinite(x) ? x : NaN; }
-          return v;
-        };
-        put(name + " (now)", col((t) => m[t]));
-        for (const w of few ? [15] : [5, 15, 30, 60]) {
-          put(`${name} (average ${w}m)`, col((t) => {
-            if (t < w - 1) return NaN;
-            let s = 0;
-            for (let i = t - w + 1; i <= t; i++) s += m[i];
-            return s / w;
-          }));
-        }
-        for (const w of few ? [15] : [1, 3, 5, 10, 15, 30, 60]) put(`${name} (change ${w}m)`, col((t) => (t >= w ? m[t] - m[t - w] : NaN)));
-        if (!few) put(name + " (since 9:20)", col((t) => (t >= START ? m[t] - m[START] : NaN)));
-      }
-    },
-  };
-}
-
-function monthly(e, exps) {
-  return Number(e.slice(8, 10)) >= 22 && !exps.some((x) => x > e && x.slice(0, 7) === e.slice(0, 7));
-}
-
-function firstSym(bucket) {
-  return bucket ? bucket.syms.values().next().value : undefined;
-}
-
+// ---------------------------------------------------------------- all readings of one day
 /**
  * day: { date, files: Map(fileName -> Map of buckets), weights: {SYM: weight} | null }
- * model: needs sums, members, top, weights. rows = minutes that hold data.
+ * cfg (the model, or the training settings): sums, members, top, weights. rows = minutes that hold data.
  */
-export function readings(day, model, rows = T) {
-  const table_ = table(), sums = model.sums;
+export function readings(day, cfg, rows = T) {
+  const w = writer(), sums = cfg.sums;
   const spotFile = day.files.get("NIFTY/spot.json.gz");
   const spotSym = spotFile ? firstSym([...spotFile.values()][0]) : undefined;
   if (!spotSym) return null;
   const spot = ffill(spotSym.p);
 
-  // NIFTY option flows
+  // spot: only its changes, never its level
+  for (const lag of [1, 3, 5, 10, 15, 30, 60]) w.put(`spot:ch${lag}`, (t) => (t >= lag ? spot[t] - spot[t - lag] : NaN));
+  let open = NaN, high = -Infinity, low = Infinity;
+  const fromOpen = nans(), fromHigh = nans(), fromLow = nans();
+  for (let t = 0; t < T; t++) {
+    const p = spot[t];
+    if (!Number.isFinite(p)) continue;
+    if (Number.isNaN(open)) open = p;
+    high = Math.max(high, p); low = Math.min(low, p);
+    fromOpen[t] = p - open; fromHigh[t] = p - high; fromLow[t] = p - low;
+  }
+  w.put("spot:open", (t) => fromOpen[t]);
+  w.put("spot:below day high", (t) => fromHigh[t]);
+  w.put("spot:above day low", (t) => fromLow[t]);
+
+  // NIFTY options: current and next expiry
   const exps = [...day.files.keys()].filter((n) => n.startsWith("NIFTY/option-")).map((n) => n.slice(13, -8))
     .filter((e) => e >= day.date).sort();
   if (!exps.length) return null;
-  const want = {
-    current: exps[0], next: exps[1], monthly: exps.slice(2).find((e) => monthly(e, exps)),
-  };
-  const totals = { current: null, next: null, monthly: null, "all expiries": null };
-  for (const e of exps) {
-    const ch = readChain([...day.files.get(`NIFTY/option-${e}.json.gz`).values()].map((b) => b.syms), "NIFTY", e, rows);
-    if (!ch) continue;
-    const tot = legTotals(ch, spot, RANGES);
-    for (const g in want) if (want[g] === e) totals[g] = tot;
-    if (!totals["all expiries"]) {
-      totals["all expiries"] = new Map(RANGES.map((r) => [r, Object.fromEntries(LEGS.map((n) => [n, Float64Array.from(tot.get(r)[n])]))]));
-    } else {
-      for (const r of RANGES) for (const n of LEGS) { const into = totals["all expiries"].get(r)[n], v = tot.get(r)[n]; for (let t = 0; t < T; t++) into[t] += v[t]; }
-    }
+  for (const [tag, e] of [["C", exps[0]], ["N", exps[1]]]) {
+    if (!e) continue;
+    const file = day.files.get(`NIFTY/option-${e}.json.gz`);
+    const ch = file && readChain([...file.values()].map((b) => b.syms), "NIFTY", e, rows);
+    if (ch) optionReadings(w, tag, ch, spot, sums);
   }
-  const names = [], cols = [];
-  for (const g in totals) {
-    for (const r of RANGES) {
-      const made = totals[g] ? flows(totals[g].get(r), sums) : null;
-      for (const name of FLOWS) {
-        const n = made ? made[name][0] : nans(), d = made ? made[name][1] : nans();
-        names.push(`${g} ${name} ${rname(r)}, number`, `${g} ${name} ${rname(r)}, %`);
-        cols.push(n.map((v, t) => (d[t] > 0 ? v : NaN)), percent(n, d));
-      }
-    }
-  }
-  table_.add(names, cols, false);
 
-  // stocks: buyers and sellers of cash and futures, and the option flows of the biggest
-  const { members, top } = model;
-  const weights = day.weights || model.weights;
-  const seg = {};
-  for (const k of ["NSE", "BSE", "fut", "next fut"]) seg[k] = [members.map(nans), members.map(nans)];
-  const empty = () => Object.fromEntries(STOCK_RANGES.map((r) => [r, Object.fromEntries(FLOWS.map((n) => [n, [nans(), nans()]]))]));
-  const options = Array.from({ length: TOP }, empty);
+  // NIFTY futures: buyers and sellers, how many times, the difference and how they change
+  const futFile = day.files.get("NIFTY/futures.json.gz");
+  const contracts = futFile ? [...futFile.values()].filter((b) => b.expiry.slice(-10) >= day.date)
+    .sort((a, b) => (a.expiry.slice(-10) < b.expiry.slice(-10) ? -1 : 1)).slice(0, 2) : [];
+  contracts.forEach((bucket, n) => {
+    const a = firstSym(bucket), tag = n ? "next" : "near";
+    if (!a) return;
+    const [b, s] = quantities(a, rows), price = ffill(a.p);
+    const times = series((t) => logRatio(b[t], s[t]));
+    const pct = series((t) => share(b[t] - s[t], b[t] + s[t]));
+    const gap = series((t) => b[t] - s[t]);
+    w.shaped(`fut:${tag} times`, times, { avg: [15], ch: [5, 15, 30], open: true });
+    w.shaped(`fut:${tag} pct`, pct, { avg: [15], ch: [1, 5, 15, 30], open: true });
+    w.shaped(`fut:${tag} difference`, gap, { avg: [15], ch: [1, 5, 15, 30, 60], open: true });
+    for (const lag of [5, 15, 30, 0]) {
+      w.put(`fut:${tag} buyers grow${lag || "open"}`, (t) => (t >= START && t >= lag ? logRatio(b[t], b[lag ? t - lag : START]) : NaN));
+      w.put(`fut:${tag} sellers grow${lag || "open"}`, (t) => (t >= START && t >= lag ? logRatio(s[t], s[lag ? t - lag : START]) : NaN));
+    }
+    const basis = series((t) => price[t] - spot[t]);
+    for (const lag of [5, 15, 60]) w.put(`fut:${tag} premium ch${lag}`, (t) => (t >= lag ? basis[t] - basis[t - lag] : NaN));
+    w.put(`fut:${tag} premium open`, (t) => (t >= START ? basis[t] - basis[START] : NaN));
+  });
+
+  stockReadings(w, day, cfg, rows);
+  return w.cols;
+}
+
+const SEGMENTS = [["NSE", "EQ"], ["BSE", "BEQ"], ["fut", "FUT"]];
+
+function stockReadings(w, day, cfg, rows) {
+  const sums = cfg.sums, { members, top } = cfg;
+  const weights = day.weights || cfg.weights;
+  const wt = members.map((s) => weights[s] || 0);
+  const whole = Math.max(wt.reduce((a, b) => a + b, 0), 1e-9);
+  const data = Object.fromEntries(SEGMENTS.map(([k]) => [k, members.map(() => null)]));
+  const options = top.map(() => null); // per top stock: per range: {Absolute, Overall, sums for the aggregate}
   members.forEach((sym, j) => {
     const file = day.files.get(`stocks/${sym}.json.gz`);
     if (!file) return;
     const buckets = [...file.values()];
     const futs = buckets.filter((b) => b.expiry.startsWith("Stock Fut"))
-      .sort((a, b) => (a.expiry.slice(-10) < b.expiry.slice(-10) ? -1 : a.expiry.slice(-10) > b.expiry.slice(-10) ? 1 : 0)).slice(0, 2);
-    const found = {
-      NSE: firstSym(file.get("NSE|Stock Cash")), BSE: firstSym(file.get("BSE|Stock Cash")),
-      fut: firstSym(futs[0]), "next fut": firstSym(futs[1]),
-    };
-    for (const k in found) {
+      .sort((a, b) => (a.expiry.slice(-10) < b.expiry.slice(-10) ? -1 : 1));
+    const found = { NSE: firstSym(file.get("NSE|Stock Cash")), BSE: firstSym(file.get("BSE|Stock Cash")), fut: firstSym(futs[0]) };
+    for (const [k] of SEGMENTS) {
       const a = found[k];
       if (!a) continue;
-      const b = clean(ffill(a.b), rows), s = clean(ffill(a.s), rows);
-      for (let t = 0; t < T; t++) {
-        const bv = Number.isNaN(b[t]) ? 0 : b[t], sv = Number.isNaN(s[t]) ? 0 : s[t];
-        if (bv + sv > 0) { seg[k][0][j][t] = bv; seg[k][1][j][t] = sv; }
-      }
+      const [b, s] = quantities(a, rows);
+      data[k][j] = { b, s, p: ffill(a.p) };
     }
-    if (top.includes(sym) && found.NSE) {
-      const keys = buckets.filter((b) => b.expiry.startsWith("Option"))
-        .sort((a, b) => (a.expiry.slice(7) < b.expiry.slice(7) ? -1 : a.expiry.slice(7) > b.expiry.slice(7) ? 1 : 0));
-      if (!keys.length) return;
-      // every exchange's bucket of the nearest expiry is its own key; the first one is used
-      const ch = readChain([keys[0].syms], sym, keys[0].expiry.slice(7), rows);
-      if (!ch) return;
-      const tot = legTotals(ch, ffill(found.NSE.p), STOCK_RANGES);
-      options[top.indexOf(sym)] = Object.fromEntries(STOCK_RANGES.map((r) => [r, flows(tot.get(r), sums)]));
-    }
+    const i = top.indexOf(sym);
+    if (i < 0 || !found.NSE) return;
+    const keys = buckets.filter((b) => b.expiry.startsWith("Option")).sort((a, b) => (a.expiry.slice(7) < b.expiry.slice(7) ? -1 : 1));
+    if (!keys.length) return;
+    const ch = readChain([keys[0].syms], sym, keys[0].expiry.slice(7), rows);
+    if (ch) options[i] = panel(ch, ffill(found.NSE.p), sums);
   });
 
-  const w = members.map((s) => weights[s] || 0);
-  const big = members.map((s, j) => (top.includes(s) ? w[j] : 0));
-  for (const [k, label] of [["NSE", "NSE cash"], ["BSE", "BSE cash"], ["fut", "near future"], ["next fut", "next future"]]) {
-    const [b, s] = seg[k];
-    const pct = members.map((_, j) => percent(b[j].map((v, t) => v - s[j][t]), b[j].map((v, t) => v + s[j][t])));
-    const gn = [], gc = [];
-    for (const [group, gw, mask] of [["all stocks", w, members.map(() => true)], ["top 10", big, big.map((v) => v > 0)]]) {
-      const up = pct.map((c) => c.map((v) => (Number.isFinite(v) ? (v > 0 ? 1 : 0) : NaN)));
-      const net = new Float64Array(T), both = new Float64Array(T);
+  // the three aggregate values; what counts for and against, and by what it is multiplied, comes with the settings
+  const how = cfg.agg;
+  const value = {};
+  for (const [k, label] of SEGMENTS) {
+    const net = nans(), pct = nans(), green = nans(), times = nans();
+    for (let t = 0; t < T; t++) {
+      let n = 0, gross = 0, there = 0, up = 0, buy = 0, sell = 0;
       for (let j = 0; j < members.length; j++) {
-        if (!mask[j]) continue;
-        for (let t = 0; t < T; t++) {
-          const sum = b[j][t] + s[j][t], diff = b[j][t] - s[j][t];
-          if (!Number.isNaN(sum)) both[t] += sum;
-          if (!Number.isNaN(diff)) net[t] += diff;
-        }
+        const d = data[k][j];
+        if (!d || !Number.isFinite(d.b[t]) || !(d.p[t] > 0)) continue;
+        const q = { b: d.b[t], s: d.s[t], p: d.p[t], w: wt[j] };
+        let f = 1, a = 0, m = 0;
+        for (const x of how.times) f *= q[x];
+        for (const x of how.plus) a += q[x];
+        for (const x of how.minus) m += q[x];
+        n += (a - m) * f; gross += (a + m) * f; buy += a * f; sell += m * f; there += wt[j];
+        if (a > m) up += wt[j];
       }
-      gn.push(`${label}, ${group}: buyers against sellers by weight`, `${label}, ${group}: stocks with more buyers`, `${label}, ${group}: all quantities together`);
-      gc.push(weighted(pct, gw), weighted(up, gw).map((v) => v * 200 - 100), percent(net, both));
+      if (there < 0.9 * whole) continue;
+      net[t] = n / how.scale; pct[t] = share(n, gross); green[t] = share(up, there); times[t] = logRatio(buy, sell);
     }
-    table_.add(gn, gc, false);
-    if (k !== "next fut") table_.add(members.map((sym) => `${label}, ${sym}: buyers against sellers`), pct, true);
+    value[label] = net;
+    w.shaped(`agg:${label} value`, net, { avg: [5, 15], ch: [1, 5, 15, 30, 60], open: true });
+    w.shaped(`agg:${label} pct`, pct, { avg: [15], ch: [5, 15, 30], open: true });
+    w.shaped(`agg:${label} weight green`, green, { avg: [15], ch: [15] });
+    w.shaped(`agg:${label} times`, times, { ch: [15] });
+  }
+  w.put("agg:how many of the three are up", (t) => {
+    let s = 0;
+    for (const k of ["FUT", "EQ", "BEQ"]) { if (!Number.isFinite(value[k][t])) return NaN; s += value[k][t] > 0 ? 1 : 0; }
+    return s;
+  });
+  w.put("agg:FUT and EQ, the smaller", (t) => Math.min(value.FUT[t], value.EQ[t]));
+  w.put("agg:FUT and EQ, the bigger", (t) => Math.max(value.FUT[t], value.EQ[t]));
+  w.put("agg:all three added", (t) => value.FUT[t] + value.EQ[t] + value.BEQ[t]);
+
+  // buyers against sellers by quantity, stock by stock and all together
+  const big = members.map((s, j) => (top.includes(s) ? wt[j] : 0));
+  for (const [k] of SEGMENTS) {
+    const pct = members.map((_, j) => (data[k][j] ? series((t) => share(data[k][j].b[t] - data[k][j].s[t], data[k][j].b[t] + data[k][j].s[t])) : nans()));
+    for (const [group, gw] of [["all", wt], ["top", big]]) {
+      w.shaped(`cash:${k} ${group} by weight`, weighted(pct, gw), { avg: [15], ch: [5, 15], open: true });
+      const up = pct.map((c) => c.map((v) => (Number.isFinite(v) ? (v > 0 ? 100 : -100) : NaN)));
+      w.shaped(`cash:${k} ${group} more buyers`, weighted(up, gw.map((v) => (v > 0 ? 1 : 0))), { avg: [15], ch: [15] });
+    }
+    for (const sym of top) {
+      const j = members.indexOf(sym);
+      w.shaped(`cash:${k} ${sym}`, j < 0 ? nans() : pct[j], { ch: [15] });
+    }
+  }
+  // how the shares themselves moved (changes only)
+  for (const lag of [5, 15, 60, 0]) {
+    const moved = members.map((_, j) => {
+      const d = data.NSE[j];
+      return d ? series((t) => { const a = lag ? t - lag : START; return t >= START && a >= 0 && d.p[a] > 0 ? (100 * (d.p[t] - d.p[a])) / d.p[a] : NaN; }) : nans();
+    });
+    w.put(`cash:price all ${lag || "open"}`, ((m) => (t) => m[t])(weighted(moved, wt)));
+    w.put(`cash:price top ${lag || "open"}`, ((m) => (t) => m[t])(weighted(moved, big)));
   }
 
-  const ow = Array.from({ length: TOP }, (_, i) => (i < top.length ? weights[top[i]] || 0 : 0));
-  const on = [], oc = [];
-  for (const r of STOCK_RANGES) {
-    for (const name of FLOWS) {
-      const each = [], tn = new Float64Array(T), td = new Float64Array(T);
-      for (const o of options) {
-        const [n, d] = o[r][name];
-        each.push(percent(n, d));
-        for (let t = 0; t < T; t++) if (d[t] > 0) { tn[t] += n[t]; td[t] += d[t]; }
-      }
-      on.push(`top 10 options ${name} ${rname(r)}: by weight`, `top 10 options ${name} ${rname(r)}: aggregate %`, `top 10 options ${name} ${rname(r)}: aggregate number`);
-      oc.push(weighted(each, ow), percent(tn, td), tn.map((v, t) => (td[t] > 0 ? v : NaN)));
+  // the stocks panel: absolute and overall flow of the big stocks, red or green
+  const ow = top.map((s) => weights[s] || 0);
+  for (const flow of ["Absolute", "Overall"]) {
+    for (let r = 1; r <= 5; r++) {
+      const pct = options.map((o) => (o ? series((t) => share(o[r][flow][0][t], o[r][flow][1][t])) : nans()));
+      const colour = series((t) => {
+        let s = 0, seen = 0;
+        for (const c of pct) if (Number.isFinite(c[t])) { seen++; s += c[t] > 0 ? 1 : c[t] < 0 ? -1 : 0; }
+        return seen >= 7 ? s : NaN;
+      });
+      const green = weighted(pct.map((c) => c.map((v) => (Number.isFinite(v) ? (v > 0 ? 100 : -100) : NaN))), ow);
+      const total = series((t) => {
+        let n = 0, d = 0;
+        for (const o of options) if (o && o[r][flow][1][t] > 0) { n += o[r][flow][0][t]; d += o[r][flow][1][t]; }
+        return share(n, d);
+      });
+      const more = r === 2 || r === 5 ? { avg: [15], ch: [5, 15], open: true } : {};
+      w.shaped(`stk:${flow} ±${r} green minus red`, colour, more);
+      w.shaped(`stk:${flow} ±${r} weight green`, green, more);
+      w.shaped(`stk:${flow} ±${r} together`, total, more);
+      if (r === 2 || r === 5) top.forEach((sym, i) => w.shaped(`stk:${flow} ±${r} ${sym}`, pct[i], { avg: [15], ch: [15] }));
     }
   }
-  table_.add(on, oc, false);
-  const pn = [], pc = [];
-  for (let i = 0; i < TOP; i++) {
-    for (const name of FLOWS) {
-      pn.push(`${i < top.length ? top[i] : i} options ${name} ATM±5`);
-      pc.push(percent(...options[i][5][name]));
-    }
-  }
-  table_.add(pn, pc, true);
-  return table_.cols;
 }
 
-// ---------------------------------------------------------------- the learner
+/** One stock's totals over ATM±1..5 the way the stocks panel adds them: r strikes below the price and r from it up. */
+function panel(ch, spot, sums) {
+  const K = ch.k.length, out = {};
+  for (let r = 1; r <= 5; r++) out[r] = { Absolute: [nans(), nans()], Overall: [nans(), nans()] };
+  for (let t = 0; t < T; t++) {
+    if (!(spot[t] > 0)) continue;
+    let i = 0;
+    while (i < K && ch.k[i] < spot[t]) i++;
+    i = Math.min(i, K - 1);
+    const tot = { cb: 0, cs: 0, pb: 0, ps: 0 };
+    for (let r = 1; r <= 5; r++) {
+      for (const j of [i - r, i + r - 1]) if (j >= 0 && j < K) for (const leg of LEGS) tot[leg] += ch[leg][j][t];
+      for (const flow of ["Absolute", "Overall"]) {
+        const [num, den] = sums[flow];
+        let n = 0, d = 0;
+        for (const k in num) n += tot[k] * num[k];
+        for (const k in den) d += tot[k] * den[k];
+        out[r][flow][0][t] = n;
+        out[r][flow][1][t] = d;
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- the model
 function bytes(b64) {
   const s = atob(b64), out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
@@ -389,25 +538,31 @@ function bytes(b64) {
 export function unpack(m) {
   const f32 = (x) => new Float32Array(bytes(x));
   const i16 = (x) => new Int16Array(bytes(x));
+  const i8 = (x) => new Int8Array(bytes(x));
   return {
     ...m,
-    mean: f32(m.mean), std: f32(m.std), pcaMean: f32(m.pcaMean),
-    comps: m.comps.map((c) => ({ scale: c.scale, v: i16(c.v) })),
-    bank: { scale: m.bank.scale, v: i16(m.bank.v) },
-    moves: m.moves.map((x) => new Int8Array(bytes(x))),
-    nets: m.nets.map((h) => h.map((net) => net.map((l) => ({ w: f32(l.w), b: f32(l.b), rows: l.rows, cols: l.cols })))),
+    spaces: m.spaces.map((s) => ({
+      ...s, mean: f32(s.mean), std: f32(s.std),
+      pca: s.pca && {
+        ...s.pca, mean: f32(s.pca.mean), comps: s.pca.comps.map((c) => ({ scale: c.scale, v: i16(c.v) })),
+        bank: { scale: s.pca.bank.scale, v: i8(s.pca.bank.v) }, moves: s.pca.moves.map((x) => new Int8Array(bytes(x))),
+      },
+    })),
+    voters: m.voters.map((list) => list.map((v) => {
+      if (v.kind === "net") return { ...v, nets: v.nets.map((net) => net.map((l) => ({ w: f32(l.w), b: f32(l.b), rows: l.rows, cols: l.cols }))) };
+      if (v.kind === "line") return { ...v, w: f32(v.w) };
+      return v;
+    })),
   };
 }
 
 function tree(t, x) {
   let i = 0;
   while (t.f[i] >= 0) {
-    let v = x[t.f[i]];
+    const v = x[t.f[i]];
     let left;
-    if (Number.isNaN(v)) {
-      if (t.m[i]) left = t.d[i] === 1;
-      else left = 0 <= t.t[i];
-    } else left = v <= t.t[i];
+    if (Number.isNaN(v)) left = t.m[i] ? t.d[i] === 1 : 0 <= t.t[i];
+    else left = v <= t.t[i];
     i = left ? t.l[i] : t.r[i];
   }
   return t.t[i];
@@ -415,8 +570,8 @@ function tree(t, x) {
 
 const sigmoid = (v) => 1 / (1 + Math.exp(-v));
 
-function net(layers, x) {
-  let a = x;
+function net(layers, q) {
+  let a = q;
   for (let n = 0; n < layers.length; n++) {
     const l = layers[n], out = new Float64Array(l.cols);
     for (let j = 0; j < l.cols; j++) {
@@ -429,64 +584,91 @@ function net(layers, x) {
   return a[0];
 }
 
-/** The chance of "up" for each time ahead at the given minute, or null if there is not enough to go on. */
-export function chance(model, cols, t) {
-  const n = model.cols.length, dims = model.comps.length;
-  if (t < START || t >= T) return null;
-  if (!model._cols || model._from !== cols) {
-    model._cols = model.cols.map((name) => cols.get(name) || null);
-    model._from = cols;
-  }
+/** The readings of one minute in the shape one space needs: raw, scaled and (if it has one) squeezed. */
+function view(space, found, t) {
+  const n = space.cols.length;
   const x = new Float64Array(n), z = new Float64Array(n);
-  const step = Math.max(1, Math.floor(n / 200));
   let any = false;
+  const step = Math.max(1, Math.floor(n / 200));
   for (let j = 0; j < n; j++) {
-    const col = model._cols[j];
+    const col = found[j];
     x[j] = col ? col[t] : NaN;
     if (j % step === 0 && Number.isFinite(x[j])) any = true;
-    let v = Math.fround(Math.fround(x[j] - model.mean[j]) / model.std[j]);
+    let v = Math.fround(Math.fround(x[j] - space.mean[j]) / space.std[j]);
     v = v > 4 ? 4 : v < -4 ? -4 : v;
-    z[j] = (Number.isNaN(v) ? 0 : v) - model.pcaMean[j];
+    z[j] = Number.isNaN(v) ? 0 : v;
   }
-  if (!any) return null;
-  const q = new Float64Array(dims);
+  if (!space.pca) return { x, z, any };
+  const { pca } = space, dims = pca.comps.length, q = new Float64Array(dims);
+  const centred = new Float64Array(n);
+  for (let j = 0; j < n; j++) centred[j] = z[j] - pca.mean[j];
   for (let c = 0; c < dims; c++) {
-    const { v, scale } = model.comps[c];
+    const { v, scale } = pca.comps[c];
     let s = 0;
-    for (let j = 0; j < n; j++) s += z[j] * v[j];
-    q[c] = (s * scale) / model.squeeze;
+    for (let j = 0; j < n; j++) s += centred[j] * v[j];
+    q[c] = (s * scale) / pca.squeeze;
   }
+  return { x, z, q, any };
+}
 
-  // the past minutes that looked most like this one: at most 25 from any day, then the nearest 150
-  const bank = model.bank.v, bs = model.bank.scale, near = [];
+/** Among the past minutes it was taught with, the `k` that looked most like this one (at most 25 from a day). */
+function nearest(pca, q, voter, h) {
+  const bank = pca.bank.v, scale = pca.bank.scale, width = pca.comps.length, moves = pca.moves[h];
+  const days = moves.length / T, near = [];
   const dist = new Float64Array(T), order = new Int32Array(T);
-  for (let d = 0; d < model.days; d++) {
+  for (let d = 0; d < days; d++) {
     for (let i = 0; i < T; i++) {
       let s = 0;
-      const at = (d * T + i) * dims;
-      for (let c = 0; c < dims; c++) { const e = q[c] - bank[at + c] * bs; s += e * e; }
+      const at = (d * T + i) * width;
+      for (let c = 0; c < voter.dims; c++) { const e = q[c] - bank[at + c] * scale; s += e * e; }
       dist[i] = s;
       order[i] = i;
     }
-    order.sort((a, b) => dist[a] - dist[b]);
+    order.sort((a, b) => dist[a] - dist[b] || a - b);
     for (let i = 0; i < 25; i++) near.push([dist[order[i]], d * T + order[i]]);
   }
-  near.sort((a, b) => a[0] - b[0]);
-  near.length = Math.min(150, near.length);
+  near.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let up = 0, counted = 0;
+  for (let i = 0; i < Math.min(voter.k, near.length); i++) {
+    const move = moves[near[i][1]];
+    if (move) { counted++; if (move > 0) up++; }
+  }
+  return up / Math.max(counted, 1);
+}
 
-  return model.horizons.map((_, h) => {
-    let raw = 0;
-    for (const t_ of model.trees[h]) raw += tree(t_, x);
-    const byTrees = sigmoid(raw);
-    let byNet = 0;
-    for (const layers of model.nets[h]) byNet += net(layers, q);
-    byNet /= model.nets[h].length;
-    let up = 0, counted = 0;
-    for (const [, row] of near) {
-      const move = model.moves[h][row];
-      if (move) { counted++; if (move > 0) up++; }
+/** The chance of "up" for each time ahead at the given minute, or null if there is not enough to go on. */
+export function chance(model, cols, t) {
+  if (t < START || t >= T) return null;
+  if (model._from !== cols) {
+    model._found = model.spaces.map((s) => s.cols.map((name) => cols.get(name) || null));
+    model._from = cols;
+  }
+  const views = model.spaces.map((s, i) => view(s, model._found[i], t));
+  if (!views.some((v) => v.any)) return null;
+  return model.voters.map((list, h) => {
+    let sum = 0;
+    const each = [];
+    for (const voter of list) {
+      const s = views[voter.space];
+      let p;
+      if (voter.kind === "trees") {
+        let raw = 0;
+        for (const one of voter.trees) raw += tree(one, s.x);
+        p = sigmoid(raw);
+      } else if (voter.kind === "line") {
+        let raw = voter.b;
+        for (let j = 0; j < s.z.length; j++) raw += s.z[j] * voter.w[j];
+        p = sigmoid(raw);
+      } else if (voter.kind === "net") {
+        p = 0;
+        for (const layers of voter.nets) p += net(layers, s.q);
+        p /= voter.nets.length;
+      } else {
+        p = nearest(model.spaces[voter.space].pca, s.q, voter, h);
+      }
+      each.push(p);
+      sum += p;
     }
-    const byPast = up / Math.max(counted, 1);
-    return { p: (byTrees + byNet + byPast) / 3, trees: byTrees, net: byNet, past: byPast };
+    return { p: sum / list.length, each };
   });
 }
