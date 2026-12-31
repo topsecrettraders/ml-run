@@ -1,0 +1,49 @@
+name: run
+on:
+  push:
+    branches: [main]
+    paths: ["run/job.txt"]
+  workflow_dispatch:
+    inputs:
+      job:
+        description: job name
+        default: check
+
+permissions:
+  contents: write
+
+concurrency:
+  group: run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - name: run the job
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          GIVEN: ${{ github.event.inputs.job }}
+        run: |
+          JOBS="${GIVEN:-$(head -n1 run/job.txt)}"
+          echo "JOB=$JOBS" >> "$GITHUB_ENV"
+          for job in $JOBS; do python -m mlcore "$job"; done
+      - name: save the report
+        if: always()
+        run: |
+          git config user.name "ml-run"
+          git config user.email "ml-run@users.noreply.github.com"
+          git add reports
+          git diff --cached --quiet && exit 0
+          git commit -qm "report: ${JOB:-run}"
+          git pull -q --rebase && git push -q

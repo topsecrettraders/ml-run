@@ -1,0 +1,8 @@
+boto3
+numpy
+pandas
+pyarrow
+lightgbm
+scikit-learn
+scipy
+pynacl
