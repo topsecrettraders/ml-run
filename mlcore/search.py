@@ -15,6 +15,7 @@ import subprocess
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import lightgbm as lgb
 import numpy as np
@@ -27,7 +28,7 @@ from threadpoolctl import threadpool_limits
 
 from . import data, features
 from .bias import HORIZONS, START, cell, outcomes, score, usual_side
-from .config import CONS, ROOT, TOP_STOCKS
+from .config import CONS, INDEX, ROOT, SUFFIX, TOP_STOCKS
 from .data import P, T
 from .slim import slim
 
@@ -43,6 +44,8 @@ SEARCH_MINUTES, END_MINUTES = 55, 235
 KEEP = 7                      # voters for each time ahead
 SETS = ["all", "nospot", "option", "strikes", "windows", "aggfut", "stocks"]
 WORKERS = max(1, os.cpu_count() or 1)
+# the site can only carry so much: the other indices go without the large "nearest past minutes" learners
+LIGHT = INDEX != "NIFTY"
 
 G = {}                        # what the worker processes read (they are forked after it is filled)
 
@@ -119,7 +122,8 @@ def extra():
 
 def load(report):
     kept = extra()
-    days = data.days()
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+    days = {d: f for d, f in data.days().items() if d < today}   # a day still being recorded is left alone
     cons = {}
     for date in days:
         rows = (data.get(f"days/{date}/constituents.json") or {}).get(CONS)
@@ -128,7 +132,7 @@ def load(report):
     first = cons[min(cons)]
     members = sorted({s for w in cons.values() for s in w})
     top = sorted(first, key=lambda s: -first[s])[:TOP_STOCKS]
-    cfg = {"sums": {k: [a, b] for k, (a, b) in features.F.SUMS.items()}, "members": members, "top": top,
+    cfg = {"root": ROOT, "cons": CONS, "sums": {k: [a, b] for k, (a, b) in features.F.SUMS.items()}, "members": members, "top": top,
            "weights": cons[max(cons)], "agg": kept["agg"], "bars": kept["bars"]}
     os.makedirs("work", exist_ok=True)
     with open("work/cfg.json", "w") as f:
@@ -221,7 +225,7 @@ def configs(count):
     pick = lambda options: options[int(rng.integers(len(options)))]
     out = []
     for i in range(count):
-        kind = pick(["trees"] * 9 + ["line"] * 5 + ["net"] * 3 + ["near"] * 3)
+        kind = pick(["trees"] * 9 + ["line"] * 5 + ["net"] * 3 + ["near"] * (0 if LIGHT else 3))
         c = {"id": i, "kind": kind, "set": pick(SETS), "window": pick([0, 0, 8]), "big": pick([False, False, True])}
         if kind == "trees":
             depth = pick([2, 3, 4])
@@ -231,7 +235,7 @@ def configs(count):
         elif kind == "line":
             c.update(C=pick([0.0001, 0.0003, 0.001, 0.003, 0.01]), top=pick([20, 60, 200, 100000]))
         elif kind == "net":
-            c.update(dims=pick([8, 16, 30]), hidden=pick([(8,), (24, 12)]), alpha=pick([1.0, 3.0, 10.0]))
+            c.update(dims=pick([8, 16] if LIGHT else [8, 16, 30]), hidden=pick([(8,), (24, 12)]), alpha=pick([1.0, 3.0, 10.0]))
         else:
             c.update(dims=pick([5, 10, 20]), near=pick([50, 150, 400]))
         out.append(c)
@@ -561,7 +565,7 @@ def run(report):
     began = time.time()
     spent = lambda: (time.time() - began) / 60
     threadpool_limits(1)
-    report("# Search for the best learner\n")
+    report(f"# Search for the best learner, {INDEX}\n")
     built, names, X, cfg = load(report)
     n = len(built)
     dates = [d["date"] for d in built]
@@ -652,7 +656,7 @@ def run(report):
         for h in range(H):
             s = score(by_day(ensemble, h), m, hold, h)
             right[delay].append(s and {key: s[key] for key in ("right", "low", "high", "n", "days")})
-    packed = {"version": 2, "horizons": HORIZONS, "sums": cfg["sums"], "members": cfg["members"], "top": cfg["top"],
+    packed = {"version": 2, "root": ROOT, "cons": CONS, "horizons": HORIZONS, "sums": cfg["sums"], "members": cfg["members"], "top": cfg["top"],
               "weights": cfg["weights"], "agg": cfg["agg"], "spaces": spaces, "voters": voters, "strength": strength, "right": right,
               "heldBack": [dates[k] for k in hold], "picked": [dates[k] for k in days if k not in hold],
               "trainedThrough": dates[-1], "history": history}
@@ -662,7 +666,7 @@ def run(report):
     small = gzip.compress(text.encode(), 9)
     with open("reports.pub") as f:
         key = PublicKey(bytes.fromhex(f.read().strip()))
-    with open("reports/model.locked", "wb") as f:
+    with open(f"reports/model{SUFFIX}.locked", "wb") as f:
         f.write(SealedBox(key).encrypt(small))
     report(f"\nPacked model: {len(text) / 1e6:.1f} MB, {len(small) / 1e6:.2f} MB compressed.")
     check_live(report, built[-1], voters, mine)

@@ -24,6 +24,7 @@ def main():
     if not job.isidentifier():
         sys.exit("bad job name")
     os.makedirs("reports", exist_ok=True)
+    from .config import SUFFIX
     lines = []
     lock = None
     if os.path.exists(LOCK):
@@ -34,7 +35,7 @@ def main():
     def report(text):
         lines.append(clean(text))
         whole = ("\n".join(lines) + "\n").encode()
-        with open(f"reports/{job}.{'locked' if lock else 'md'}", "wb") as f:
+        with open(f"reports/{job}{SUFFIX}.{'locked' if lock else 'md'}", "wb") as f:
             f.write(lock.encrypt(whole) if lock else whole)
 
     missing = [n for n in SECRETS if not os.environ.get(n, "").strip()]

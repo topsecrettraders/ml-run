@@ -1,0 +1,46 @@
+name: index
+on:
+  push:
+    branches: [main]
+    paths: ["run/index.txt"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        index: [BANKNIFTY, SENSEX]
+    concurrency:
+      group: index-${{ matrix.index }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - name: run the job
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          INDEX: ${{ matrix.index }}
+        run: python -m mlcore search
+      - name: save the report
+        if: always()
+        run: |
+          git config user.name "ml-run"
+          git config user.email "ml-run@users.noreply.github.com"
+          git add reports
+          git diff --cached --quiet && exit 0
+          git commit -qm "report: search ${{ matrix.index }}"
+          for i in 1 2 3 4 5; do git pull -q --rebase && git push -q && exit 0; sleep 15; done
+          exit 1

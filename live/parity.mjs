@@ -6,7 +6,7 @@ import { chance, readings, unpack, T } from "./engine.js";
 const [folder, date, modelFile, outFile] = process.argv.slice(2);
 const model = unpack(JSON.parse(readFileSync(modelFile, "utf8")));
 const began = Date.now();
-const { day, rows } = await loadDay(folder, date);
+const { day, rows } = await loadDay(folder, date, model);
 const read = Date.now();
 const cols = readings(day, model, rows);
 const built = Date.now();

@@ -219,7 +219,7 @@ function flowPct(tot, sums, name) {
   return share(n, d);
 }
 
-// ---------------------------------------------------------------- NIFTY options, strike by strike around ATM
+// ---------------------------------------------------------------- index options, strike by strike around ATM
 const METRICS = ["cb%", "cs%", "pb%", "ps%", "Net%", "Overall%", "Absolute%"];
 
 function metrics(tot, sums, out) {
@@ -329,7 +329,7 @@ function optionReadings(w, tag, ch, spot, sums) {
  */
 export function readings(day, cfg, rows = T) {
   const w = writer(), sums = cfg.sums;
-  const spotFile = day.files.get("NIFTY/spot.json.gz");
+  const root = cfg.root || "NIFTY", spotFile = day.files.get(`${root}/spot.json.gz`);
   const spotSym = spotFile ? firstSym([...spotFile.values()][0]) : undefined;
   if (!spotSym) return null;
   const spot = ffill(spotSym.p);
@@ -349,19 +349,20 @@ export function readings(day, cfg, rows = T) {
   w.put("spot:below day high", (t) => fromHigh[t]);
   w.put("spot:above day low", (t) => fromLow[t]);
 
-  // NIFTY options: current and next expiry
-  const exps = [...day.files.keys()].filter((n) => n.startsWith("NIFTY/option-")).map((n) => n.slice(13, -8))
+  // the index's options: current and next expiry (some have only one recorded)
+  const head = `${root}/option-`;
+  const exps = [...day.files.keys()].filter((n) => n.startsWith(head)).map((n) => n.slice(head.length, -8))
     .filter((e) => e >= day.date).sort();
   if (!exps.length) return null;
   for (const [tag, e] of [["C", exps[0]], ["N", exps[1]]]) {
     if (!e) continue;
-    const file = day.files.get(`NIFTY/option-${e}.json.gz`);
-    const ch = file && readChain([...file.values()].map((b) => b.syms), "NIFTY", e, rows);
+    const file = day.files.get(`${head}${e}.json.gz`);
+    const ch = file && readChain([...file.values()].map((b) => b.syms), root, e, rows);
     if (ch) optionReadings(w, tag, ch, spot, sums);
   }
 
-  // NIFTY futures: buyers and sellers, how many times, the difference and how they change
-  const futFile = day.files.get("NIFTY/futures.json.gz");
+  // the index's futures: buyers and sellers, how many times, the difference and how they change
+  const futFile = day.files.get(`${root}/futures.json.gz`);
   const contracts = futFile ? [...futFile.values()].filter((b) => b.expiry.slice(-10) >= day.date)
     .sort((a, b) => (a.expiry.slice(-10) < b.expiry.slice(-10) ? -1 : 1)).slice(0, 2) : [];
   contracts.forEach((bucket, n) => {
@@ -485,7 +486,7 @@ function stockReadings(w, day, cfg, rows) {
       const colour = series((t) => {
         let s = 0, seen = 0;
         for (const c of pct) if (Number.isFinite(c[t])) { seen++; s += c[t] > 0 ? 1 : c[t] < 0 ? -1 : 0; }
-        return seen >= 7 ? s : NaN;
+        return seen >= Math.ceil(0.7 * top.length) ? s : NaN;
       });
       const green = weighted(pct.map((c) => c.map((v) => (Number.isFinite(v) ? (v > 0 ? 100 : -100) : NaN))), ow);
       const total = series((t) => {
