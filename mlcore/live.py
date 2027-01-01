@@ -72,11 +72,3 @@ def run(report):
     done = subprocess.run(["node", "--expose-gc", "live/check.mjs", folder, date, "work/cfg.json", str(max(rows, 31))],
                           capture_output=True, text=True, timeout=600)
     report("\n## Reading it\n```\n" + done.stdout[-6000:] + (done.stderr[-2000:] if done.returncode else "") + "\n```")
-    if os.path.exists(f"{folder}/readings.bin"):
-        from nacl.public import PublicKey, SealedBox
-        with open("reports.pub") as f:
-            lock = SealedBox(PublicKey(bytes.fromhex(f.read().strip())))
-        with open(f"{folder}/names.json", "rb") as a, open(f"{folder}/readings.bin", "rb") as b:
-            head, body = a.read(), b.read()
-        with open("reports/readings.locked", "wb") as f:
-            f.write(lock.encrypt(len(head).to_bytes(4, "big") + head + body))
