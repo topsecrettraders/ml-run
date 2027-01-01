@@ -67,7 +67,7 @@ def run(report):
     with open("work/cfg.json", "w") as f:
         json.dump(cfg, f)
     last = index.get("last_minute") or ""
-    rows = min(int(last[:2]) * 60 + int(last[3:5]) - (9 * 60 + 15) + 1, 375) if len(last) >= 5 else 0
+    rows = min(int(last[:2]) * 60 + int(last[3:5]) - (9 * 60 + 15) + 1, data.T) if len(last) >= 5 else 0
     report(f"\nMinutes the site would work out: {rows}")
     done = subprocess.run(["node", "--expose-gc", "live/check.mjs", folder, date, "work/cfg.json", str(max(rows, 31))],
                           capture_output=True, text=True, timeout=600)

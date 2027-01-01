@@ -2,7 +2,7 @@
 // and runs on the site, so the two cannot differ. It holds no flow calculations of its own: they arrive inside
 // the settings it is given.
 
-export const T = 375;
+export const T = 390;
 const FIRST = 9 * 60 + 15, START = 5;
 const LEGS = ["cb", "cs", "pb", "ps"];
 const FLOWS = ["Net", "Overall", "Absolute"];

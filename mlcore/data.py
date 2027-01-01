@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-FIRST, T = 9 * 60 + 15, 375          # minutes 09:15 .. 15:29
+FIRST, T = 9 * 60 + 15, 390          # minutes 09:15 .. 15:44 (index F&O close: 15:45)
 MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 FIELDS = "pvobs"                     # price, volume, open interest, buy quantity, sell quantity
 P, V, O, B, S = range(5)

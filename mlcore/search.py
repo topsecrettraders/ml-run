@@ -627,6 +627,13 @@ def run(report):
     for k in hold:
         r = rights(ensemble[[days.index(k)]], [k], moves)[0]
         report(f"| {dates[k]} | " + " | ".join("-" if not np.isfinite(v) else f"{100 * v:.0f}%" for v in r) + " |")
+    old_end = 375                                                     # the column of 15:30
+    moved = sum(int((np.nan_to_num(moves[k][old_end:, 0]) != 0).sum()) for k in range(n))
+    report(f"\nMinutes from 15:30 on in which the future's price changed, all {n} days: {moved}.")
+    early, late_part = ({k: (np.arange(T) < old_end) == first for k in hold} for first in (True, False))
+    table(report, "Held-back days, the vote, by time of day.", [
+        (label, [cell(score(by_day(ensemble, h), moves, hold, h, part)) for h in range(H)])
+        for label, part in (("09:15 to 15:29", early), ("15:30 to 15:44", late_part))])
     report("\n## The voters chosen\n| minutes ahead | kind | readings | days taught | only big moves | search score |\n|---|---|---|---|---|---|")
     for h in range(H):
         for i in chosen[h]:
