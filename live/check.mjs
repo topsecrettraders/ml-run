@@ -38,3 +38,12 @@ if (cols) {
     console.log(`minute row ${t}: ${have} readings have a value`);
   }
 }
+// the readings themselves, for the owner to try the model on (only ever saved locked)
+if (cols) {
+  const names = [...cols.keys()], all = new Float32Array(names.length * 375);
+  names.forEach((n, i) => all.set(cols.get(n), i * 375));
+  const { writeFileSync } = await import("node:fs");
+  const { gzipSync } = await import("node:zlib");
+  writeFileSync(join(folder, "readings.bin"), gzipSync(Buffer.from(all.buffer)));
+  writeFileSync(join(folder, "names.json"), JSON.stringify({ names, rows: Number(rows) }));
+}
