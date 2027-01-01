@@ -613,7 +613,7 @@ function view(space, found, t) {
 
 /** Among the past minutes it was taught with, the `k` that looked most like this one (at most 25 from a day). */
 function nearest(pca, q, voter, h) {
-  const bank = pca.bank.v, scale = pca.bank.scale, width = pca.comps.length, moves = pca.moves[h];
+  const bank = pca.bank.v, scale = pca.bank.scale, width = pca.width ?? pca.comps.length, moves = pca.moves[h];
   const days = moves.length / T, near = [];
   const dist = new Float64Array(T), order = new Int32Array(T);
   for (let d = 0; d < days; d++) {

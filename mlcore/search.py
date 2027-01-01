@@ -29,6 +29,7 @@ from . import data, features
 from .bias import HORIZONS, START, cell, outcomes, score, usual_side
 from .config import CONS, ROOT, TOP_STOCKS
 from .data import P, T
+from .slim import slim
 
 warnings.filterwarnings("ignore")
 H = len(HORIZONS)
@@ -655,7 +656,7 @@ def run(report):
               "weights": cfg["weights"], "agg": cfg["agg"], "spaces": spaces, "voters": voters, "strength": strength, "right": right,
               "heldBack": [dates[k] for k in hold], "picked": [dates[k] for k in days if k not in hold],
               "trainedThrough": dates[-1], "history": history}
-    text = json.dumps(packed, separators=(",", ":"))
+    text = json.dumps(slim(packed), separators=(",", ":"))
     with open("work/model.json", "w") as f:
         f.write(text)
     small = gzip.compress(text.encode(), 9)
